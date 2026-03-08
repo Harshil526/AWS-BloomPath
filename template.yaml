@@ -1,0 +1,670 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: BloomPath SHG-NGO Module - AWS Serverless Architecture
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Timeout: 30
+    MemorySize: 256
+    Environment:
+      Variables:
+        REGION: !Ref AWS::Region
+        USERS_TABLE: !Ref UsersTable
+        JOBS_TABLE: !Ref JobsTable
+        APPLICATIONS_TABLE: !Ref ApplicationsTable
+        NGO_TABLE: !Ref NGOTable
+        SHG_TABLE: !Ref SHGTable
+        UPLOADS_BUCKET: !Ref UploadsBucket
+        USER_POOL_ID: !Ref BloomPathUserPool
+        USER_POOL_CLIENT_ID: !Ref BloomPathUserPoolClient
+        BEDROCK_MODEL_ID: !Ref BedrockModelId
+  Api:
+    Cors:
+      AllowMethods: "'GET,POST,PUT,DELETE,OPTIONS'"
+      AllowHeaders: "'Content-Type,Authorization,X-Amz-Date,X-Api-Key'"
+      AllowOrigin: "'*'"
+
+Parameters:
+  BedrockModelId:
+    Type: String
+    Default: anthropic.claude-3-sonnet-20240229-v1:0
+    Description: Bedrock model ID for AI suggestions
+
+Resources:
+
+  # ─── DynamoDB Tables ──────────────────────────────────────────────────────────
+  # TableName omitted intentionally — CloudFormation auto-generates unique names.
+  # Hardcoded TableNames cause AWS::EarlyValidation::ResourceExistenceCheck to
+  # fail if the table already exists from a prior failed deployment.
+
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+
+  NGOTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: ngoId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: ngoId
+          KeyType: HASH
+
+  SHGTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: shgId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: shgId
+          KeyType: HASH
+
+  JobsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: jobId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: jobId
+          KeyType: HASH
+
+  ApplicationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: applicationId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: applicationId
+          KeyType: HASH
+
+  # ─── S3 Bucket ────────────────────────────────────────────────────────────────
+  # BucketName omitted — auto-generated to prevent conflict on re-deploy.
+
+  UploadsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ['*']
+            AllowedMethods: [GET, PUT, POST]
+            AllowedOrigins: ['*']
+            MaxAge: 3600
+
+  # ─── Cognito ──────────────────────────────────────────────────────────────────
+
+  BloomPathUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub ${AWS::StackName}-UserPool
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Required: true
+          Mutable: false
+        - Name: role
+          AttributeDataType: String
+          Required: false
+          Mutable: true
+        - Name: full_name
+          AttributeDataType: String
+          Required: false
+          Mutable: true
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: false
+          RequireLowercase: false
+          RequireNumbers: false
+          RequireSymbols: false
+
+  BloomPathUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub ${AWS::StackName}-WebClient
+      UserPoolId: !Ref BloomPathUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+        - ALLOW_USER_SRP_AUTH
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+
+  # ─── API Gateway ──────────────────────────────────────────────────────────────
+
+  BloomPathApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub ${AWS::StackName}-API
+      StageName: prod
+      Auth:
+        DefaultAuthorizer: CognitoAuthorizer
+        AddDefaultAuthorizerToCorsPreflight: false
+        Authorizers:
+          CognitoAuthorizer:
+            UserPoolArn: !GetAtt BloomPathUserPool.Arn
+      Cors:
+        AllowMethods: "'GET,POST,PUT,DELETE,OPTIONS'"
+        AllowHeaders: "'Content-Type,Authorization'"
+        AllowOrigin: "'*'"
+
+  # ─── Lambda Functions ─────────────────────────────────────────────────────────
+  # FunctionName omitted on ALL functions — hardcoded names cause
+  # AWS::EarlyValidation::ResourceExistenceCheck failures on stack updates.
+
+  GetJobsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/getJobs/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:Scan, dynamodb:Query]
+              Resource: !GetAtt JobsTable.Arn
+      Events:
+        GetJobs:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /jobs
+            Method: GET
+            Auth:
+              Authorizer: NONE
+
+  CreateJobFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/createJob/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:PutItem]
+              Resource: !GetAtt JobsTable.Arn
+      Events:
+        CreateJob:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /jobs
+            Method: POST
+
+  ApplyJobFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/applyJob/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:PutItem]
+              Resource: !GetAtt ApplicationsTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:GetItem]
+              Resource: !GetAtt JobsTable.Arn
+      Events:
+        ApplyJob:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /apply
+            Method: POST
+
+  CreateNGOFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/createNGO/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:GetItem]
+              Resource: !GetAtt NGOTable.Arn
+      Events:
+        CreateNGO:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /ngo/create
+            Method: POST
+
+  CreateSHGFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/createSHG/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:GetItem]
+              Resource: !GetAtt SHGTable.Arn
+      Events:
+        CreateSHG:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /shg/create
+            Method: POST
+
+  AiSuggestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/aiSuggest/
+      Handler: index.handler
+      Timeout: 60
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [bedrock:InvokeModel]
+              Resource: !Sub arn:aws:bedrock:${AWS::Region}::foundation-model/anthropic.claude-3-sonnet-20240229-v1:0
+      Events:
+        AiSuggest:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /ai/suggest
+            Method: POST
+
+  UploadUrlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/uploadUrl/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [s3:PutObject]
+              Resource: !Sub ${UploadsBucket.Arn}/*
+      Events:
+        UploadUrl:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /upload-url
+            Method: POST
+
+  # ─── New Profile & Dashboard Functions ───────────────────────────────────────
+
+  CreateJobSeekerProfileFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/createJobSeekerProfile/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt UsersTable.Arn
+      Events:
+        CreateJobSeekerProfile:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /createJobSeekerProfile
+            Method: POST
+
+  CreateEmployerProfileFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/createEmployerProfile/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt UsersTable.Arn
+      Events:
+        CreateEmployerProfile:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /createEmployerProfile
+            Method: POST
+
+  CreateNGOProfileFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/createNGOProfile/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:GetItem]
+              Resource:
+                - !GetAtt NGOTable.Arn
+                - !GetAtt UsersTable.Arn
+      Events:
+        CreateNGOProfile:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /createNGOProfile
+            Method: POST
+
+  CreateMicroJobFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/createMicroJob/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:PutItem]
+              Resource: !GetAtt JobsTable.Arn
+      Events:
+        CreateMicroJob:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /createMicroJob
+            Method: POST
+
+  ApproveWorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/approveWorker/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:UpdateItem, dynamodb:GetItem]
+              Resource: !GetAtt ApplicationsTable.Arn
+      Events:
+        ApproveWorker:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /approveWorker
+            Method: POST
+
+  CompleteTaskFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/completeTask/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:UpdateItem, dynamodb:GetItem]
+              Resource: !GetAtt ApplicationsTable.Arn
+      Events:
+        CompleteTask:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /completeTask
+            Method: POST
+
+  GetWorkerTasksFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/getWorkerTasks/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:Scan, dynamodb:Query]
+              Resource: !GetAtt ApplicationsTable.Arn
+      Events:
+        GetWorkerTasks:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /workerTasks
+            Method: GET
+
+  CreateTrainingModuleFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/createTrainingModule/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:PutItem]
+              Resource: !GetAtt NGOTable.Arn
+      Events:
+        CreateTrainingModule:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /createTrainingModule
+            Method: POST
+
+  GetTrainingModulesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/getTrainingModules/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:Scan]
+              Resource: !GetAtt NGOTable.Arn
+      Events:
+        GetTrainingModules:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /trainingModules
+            Method: GET
+            Auth:
+              Authorizer: NONE
+
+  AssignCounsellorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/assignCounsellor/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:PutItem]
+              Resource: !GetAtt NGOTable.Arn
+      Events:
+        AssignCounsellor:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /assignCounsellor
+            Method: POST
+
+  GetLearnerProgressFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/getLearnerProgress/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:Scan, dynamodb:Query]
+              Resource: !GetAtt NGOTable.Arn
+      Events:
+        GetLearnerProgress:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /learnerProgress
+            Method: GET
+
+  GetAnalyticsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/getAnalytics/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:Scan, dynamodb:Query]
+              Resource:
+                - !GetAtt JobsTable.Arn
+                - !GetAtt ApplicationsTable.Arn
+      Events:
+        GetAnalytics:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /analytics
+            Method: GET
+
+  UpdateProfileFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/updateProfile/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt UsersTable.Arn
+      Events:
+        UpdateProfile:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /updateProfile
+            Method: POST
+
+
+  GetUsersFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/getUsers/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:Scan]
+              Resource:
+                - !GetAtt UsersTable.Arn
+                - !GetAtt JobsTable.Arn
+                - !GetAtt ApplicationsTable.Arn
+      Events:
+        GetUsers:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /admin/users
+            Method: GET
+            Auth:
+              Authorizer: NONE
+        GetUsersOptions:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /admin/users
+            Method: OPTIONS
+            Auth:
+              Authorizer: NONE
+
+
+  AdminActionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/adminAction/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:UpdateItem, dynamodb:GetItem]
+              Resource:
+                - !GetAtt UsersTable.Arn
+                - !GetAtt ApplicationsTable.Arn
+      Events:
+        AdminAction:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /admin/action
+            Method: POST
+            Auth:
+              Authorizer: NONE
+        AdminActionOptions:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /admin/action
+            Method: OPTIONS
+            Auth:
+              Authorizer: NONE
+
+
+  GetProfileFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/getProfile/
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem]
+              Resource: !GetAtt UsersTable.Arn
+      Events:
+        GetProfile:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BloomPathApi
+            Path: /getProfile
+            Method: GET
+            Auth:
+              Authorizer: NONE
+
+# ─── Outputs ───────────────────────────────────────────────────────────────────
+
+Outputs:
+  ApiUrl:
+    Description: API Gateway endpoint URL
+    Value: !Sub https://${BloomPathApi}.execute-api.${AWS::Region}.amazonaws.com/prod
+
+  UserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref BloomPathUserPool
+
+  UserPoolClientId:
+    Description: Cognito User Pool Client ID
+    Value: !Ref BloomPathUserPoolClient
+
+  UploadsBucketName:
+    Description: S3 Uploads Bucket
+    Value: !Ref UploadsBucket
+
+  UsersTableName:
+    Value: !Ref UsersTable
+
+  JobsTableName:
+    Value: !Ref JobsTable
+
+  ApplicationsTableName:
+    Value: !Ref ApplicationsTable
+
+  NGOTableName:
+    Value: !Ref NGOTable
+
+  SHGTableName:
+    Value: !Ref SHGTable
